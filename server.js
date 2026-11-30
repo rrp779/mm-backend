@@ -470,6 +470,13 @@ function sanitizeIncomingCart(cart) {
       return false;
     }
 
+    // Zero-quantity item (Shopify Storefront Cart sets quantity=0 for out-of-stock lines)
+    const rawQty = item.quantity !== undefined ? item.quantity : item.qty;
+    if (rawQty !== undefined && Number(rawQty) <= 0) {
+      console.warn(`[Cart Sanitizer] Removed zero-quantity (out-of-stock) item: ${title || handle || variantId}`);
+      return false;
+    }
+
     return true;
   });
 }
@@ -487,7 +494,7 @@ function buildShopifyLineItemsWithPromotions(rawCart) {
   const items = cart.map(item => ({
     ...item,
     numericVariantId: String(toNumericId(item.variant_id || item.variantId) || ""),
-    qty: Math.max(1, Number(item.quantity || item.qty || 1)),
+    qty: Math.max(1, Number(item.quantity ?? item.qty ?? 1)),
     unitPrice: Number(item.price || 0)
   }));
 
@@ -2442,8 +2449,17 @@ app.get("/api/products/:id", async (req, res) => {
         node {
           id
           title
+          inventoryPolicy
+          inventoryQuantity
+          image {
+            url
+          }
           price
           compareAtPrice
+          selectedOptions {
+            name
+            value
+          }
         }
       }
     }
@@ -2460,9 +2476,29 @@ app.get("/api/products/:id", async (req, res) => {
       }
     );
 
-    const product = response.data.data.product;
+    const product = response.data?.data?.product;
+    if (!product) {
+      return res.status(404).json({ error: "Product not found" });
+    }
 
-    cache.set(cacheKey, product, 300);
+    // Map Admin API inventory fields to Storefront-compatible fields expected by mobile app
+    if (product.variants && Array.isArray(product.variants.edges)) {
+      product.variants.edges = product.variants.edges.map((edge) => {
+        const node = edge?.node || {};
+        const qty = typeof node.inventoryQuantity === "number" ? node.inventoryQuantity : 0;
+        const policy = String(node.inventoryPolicy || "DENY").toUpperCase();
+        return {
+          ...edge,
+          node: {
+            ...node,
+            quantityAvailable: qty,
+            availableForSale: policy === "CONTINUE" || qty > 0,
+          },
+        };
+      });
+    }
+
+    cache.set(cacheKey, product, 60);
 
     res.json(product);
 
@@ -3597,71 +3633,7 @@ app.get("/api/admin/tracking/metrics", requireAdminMonitor, async (req, res) => 
 
 /* ------------------ SINGLE PRODUCT (ADMIN GRAPHQL) ------------------ */
 
-app.get("/api/products/:id", async (req, res) => {
-  try {
-    const productId = decodeURIComponent(req.params.id);
-
-    const response = await axios.post(
-      `https://${process.env.SHOPIFY_STORE}/admin/api/2024-04/graphql.json`,
-      {
-        query: `
-{
-  product(id: "${productId}") {
-    id
-    title
-    descriptionHtml
-    images(first: 10) {
-      edges {
-        node { url }
-      }
-    }
-    variants(first: 50) {
-      edges {
-        node {
-          id
-          title
-          availableForSale
-          inventoryPolicy
-          inventoryQuantity
-          image {
-            url
-          }
-          price
-          compareAtPrice
-          selectedOptions {
-            name
-            value
-          }
-        }
-      }
-    }
-  }
-}
-`,
-      },
-      {
-        headers: {
-          "X-Shopify-Access-Token": process.env.SHOPIFY_ADMIN_TOKEN,
-          "Content-Type": "application/json",
-        },
-      }
-    );
-
-    // 🔥 Handle GraphQL errors safely
-    if (!response.data.data || !response.data.data.product) {
-      console.error("GraphQL Error:", {
-        message: response?.data?.errors?.[0]?.message || "Unknown GraphQL error",
-      });
-      return res.status(500).json({});
-    }
-
-    res.json(response.data.data.product);
-
-  } catch (err) {
-    console.error("Product Fetch Error:", errorInfo(err));
-    res.status(500).json({});
-  }
-});
+// (Duplicate /api/products/:id route removed; handled by cached route above with inventory fields)
 
 
 app.get("/api/shopify/collections", async (req, res) => {
@@ -4177,6 +4149,119 @@ app.post("/api/cart/calculate-promotions", (req, res) => {
   }
 });
 
+/**
+ * Validate real-time Shopify inventory for every item in cart before Razorpay payment.
+ * Returns { ok: boolean, outOfStockItems: Array, error?: string }.
+ */
+async function validateCartInventory(cartItems) {
+  if (!Array.isArray(cartItems) || cartItems.length === 0) {
+    return { ok: false, outOfStockItems: [], error: "Your cart is empty." };
+  }
+
+  // Aggregate requested quantities per variant ID
+  const requestedByVariant = new Map();
+  for (const item of cartItems) {
+    const numId = toNumericId(item.variant_id);
+    if (!numId) continue;
+    const gid = `gid://shopify/ProductVariant/${numId}`;
+    const qty = Math.max(1, Number(item.quantity || 1));
+    requestedByVariant.set(gid, (requestedByVariant.get(gid) || 0) + qty);
+  }
+
+  const gids = Array.from(requestedByVariant.keys());
+  if (gids.length === 0) {
+    return { ok: false, outOfStockItems: [], error: "No valid products found in cart." };
+  }
+
+  const query = `
+    query ValidateCartInventory($ids: [ID!]!) {
+      nodes(ids: $ids) {
+        ... on ProductVariant {
+          id
+          title
+          inventoryQuantity
+          inventoryPolicy
+          product {
+            title
+            status
+          }
+        }
+      }
+    }
+  `;
+
+  const resp = await axios.post(
+    `https://${process.env.SHOPIFY_STORE}/admin/api/2024-04/graphql.json`,
+    { query, variables: { ids: gids } },
+    {
+      headers: {
+        "X-Shopify-Access-Token": process.env.SHOPIFY_ADMIN_TOKEN,
+        "Content-Type": "application/json",
+      },
+      timeout: 10000,
+    }
+  );
+
+  const nodes = resp.data?.data?.nodes || [];
+  const nodeById = new Map();
+  for (const n of nodes) {
+    if (n && n.id) nodeById.set(n.id, n);
+  }
+
+  const outOfStockItems = [];
+  for (const [gid, requestedQty] of requestedByVariant.entries()) {
+    const variant = nodeById.get(gid);
+    if (!variant) {
+      outOfStockItems.push({
+        variant_id: gid,
+        title: "Unavailable product",
+        requested: requestedQty,
+        available: 0,
+      });
+      continue;
+    }
+
+    const productTitle = variant.product?.title || "Product";
+    const variantTitle = variant.title && variant.title !== "Default Title" ? ` (${variant.title})` : "";
+    const fullTitle = `${productTitle}${variantTitle}`;
+    const status = String(variant.product?.status || "ACTIVE").toUpperCase();
+    const policy = String(variant.inventoryPolicy || "DENY").toUpperCase();
+    const availableQty = typeof variant.inventoryQuantity === "number" ? variant.inventoryQuantity : 0;
+
+    if (status !== "ACTIVE") {
+      outOfStockItems.push({
+        variant_id: gid,
+        title: fullTitle,
+        requested: requestedQty,
+        available: 0,
+      });
+      continue;
+    }
+
+    if (policy !== "CONTINUE" && availableQty < requestedQty) {
+      outOfStockItems.push({
+        variant_id: gid,
+        title: fullTitle,
+        requested: requestedQty,
+        available: Math.max(0, availableQty),
+      });
+    }
+  }
+
+  if (outOfStockItems.length > 0) {
+    const summary = outOfStockItems
+      .map((i) => (i.available <= 0 ? `${i.title} (Out of stock)` : `${i.title} (Only ${i.available} left)`))
+      .join(", ");
+    return {
+      ok: false,
+      outOfStockItems,
+      error: `Some items in your cart are out of stock: ${summary}. Please update your cart before paying.`,
+    };
+  }
+
+  return { ok: true, outOfStockItems: [] };
+}
+
 app.post("/api/payment/create-order", async (req, res) => {
   try {
     const {
@@ -4216,6 +4301,23 @@ app.post("/api/payment/create-order", async (req, res) => {
 
     // Sanitize incoming cart from client
     const sanitizedCart = sanitizeIncomingCart(cart);
+
+    // Real-time Shopify inventory check BEFORE creating Razorpay order
+    try {
+      const stockCheck = await validateCartInventory(sanitizedCart);
+      if (!stockCheck.ok) {
+        console.warn("[Create Order] Blocked due to out-of-stock items:", stockCheck.outOfStockItems);
+        return res.status(400).json({
+          error: stockCheck.error,
+          outOfStockItems: stockCheck.outOfStockItems,
+        });
+      }
+    } catch (invErr) {
+      console.error("[Create Order] Inventory check failed:", invErr.message);
+      return res.status(503).json({
+        error: "Unable to verify product stock right now. Please try again.",
+      });
+    }
 
     // Evaluate automatic promotions on cart
     const autoOffers = buildShopifyLineItemsWithPromotions(sanitizedCart);
@@ -4823,7 +4925,7 @@ async function processAndCreateShopifyOrder({
         {
           kind: "sale",
           status: "success",
-          amount: Math.max(orderTotal, calculatedOrderTotal).toFixed(2),
+          amount: orderTotal.toFixed(2),
           gateway: "Razorpay",
         },
       ],
