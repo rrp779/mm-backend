@@ -1301,6 +1301,7 @@ app.use(express.json({
 
 app.use("/api/notifications", require("./routes/notificationRoutes"));
 app.use("/api/webhooks", require("./routes/webhookRoutes"));
+app.use("/api/rewards", require("./routes/rewardRoutes"));
 
 app.use((req, res, next) => {
   res.locals.reqId = res.locals.reqId || newReqId();
