@@ -27,6 +27,7 @@ const rewardTransactionSchema = new mongoose.Schema(
         "REDEEM",
         "CLAWBACK",
         "ADMIN_ADJUST",
+        "WALLET_TOPUP",
       ],
       required: true,
     },

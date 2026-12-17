@@ -1,6 +1,7 @@
 const express = require("express");
 const crypto = require("crypto");
 const axios = require("axios");
+const Razorpay = require("razorpay");
 const RewardWallet = require("../models/RewardWallet");
 const RewardTransaction = require("../models/RewardTransaction");
 
@@ -368,6 +369,105 @@ router.post("/admin/adjust", async (req, res) => {
   } catch (err) {
     console.error("POST /api/rewards/admin/adjust error:", err.message);
     res.status(500).json({ error: "Failed to adjust points" });
+  }
+});
+
+/* ================= RAZORPAY WALLET TOP-UP ================= */
+router.post("/wallet/topup-order", async (req, res) => {
+  try {
+    const { customerId, email, phone, amount } = req.body;
+    const amt = Math.floor(Number(amount) || 0);
+    if (amt < 100 || amt > 50000) {
+      return res.status(400).json({ error: "Top-up amount must be between ₹100 and ₹50,000" });
+    }
+    const wallet = await getOrCreateWallet({ customerId, email, phone });
+    if (!wallet) return res.status(400).json({ error: "Customer identifier required" });
+
+    const rzp = new Razorpay({
+      key_id: process.env.RAZORPAY_KEY_ID,
+      key_secret: process.env.RAZORPAY_KEY_SECRET,
+    });
+
+    const order = await rzp.orders.create({
+      amount: amt * 100,
+      currency: "INR",
+      receipt: `mmw_${Date.now().toString().slice(-8)}`,
+      notes: { customerKey: wallet.customerKey, type: "wallet_topup" },
+    });
+
+    res.json({
+      orderId: order.id,
+      amount: order.amount,
+      amountInr: amt,
+      currency: order.currency,
+      keyId: process.env.RAZORPAY_KEY_ID,
+    });
+  } catch (err) {
+    console.error("POST /api/rewards/wallet/topup-order error:", err.message);
+    res.status(500).json({ error: "Failed to initiate Razorpay top-up" });
+  }
+});
+
+router.post("/wallet/topup-verify", async (req, res) => {
+  try {
+    const {
+      customerId,
+      email,
+      phone,
+      amountInr,
+      razorpay_order_id,
+      razorpay_payment_id,
+      razorpay_signature,
+    } = req.body;
+
+    if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
+      return res.status(400).json({ error: "Missing Razorpay payment details" });
+    }
+
+    const expected = crypto
+      .createHmac("sha256", process.env.RAZORPAY_KEY_SECRET)
+      .update(`${razorpay_order_id}|${razorpay_payment_id}`)
+      .digest("hex");
+
+    if (expected !== razorpay_signature) {
+      return res.status(400).json({ error: "Payment signature verification failed" });
+    }
+
+    const alreadyDone = await RewardTransaction.findOne({
+      referenceId: razorpay_payment_id,
+      type: "WALLET_TOPUP",
+    });
+    if (alreadyDone) {
+      return res.json({ success: true, duplicate: true });
+    }
+
+    const wallet = await getOrCreateWallet({ customerId, email, phone });
+    if (!wallet) return res.status(400).json({ error: "Customer not found" });
+
+    const amt = Math.floor(Number(amountInr) || 0);
+    wallet.walletBalanceInr += amt;
+    await wallet.save();
+
+    await RewardTransaction.create({
+      walletId: wallet._id,
+      customerKey: wallet.customerKey,
+      txnId: generateTxnId(),
+      type: "WALLET_TOPUP",
+      points: 0,
+      rupeeValue: amt,
+      referenceId: razorpay_payment_id,
+      title: `Wallet Top-Up`,
+      description: `Added ₹${amt} via Razorpay`,
+      expiresAt: oneYearFromNow(),
+    });
+
+    res.json({
+      success: true,
+      walletBalanceInr: wallet.walletBalanceInr,
+    });
+  } catch (err) {
+    console.error("POST /api/rewards/wallet/topup-verify error:", err.message);
+    res.status(500).json({ error: "Failed to verify wallet top-up" });
   }
 });
 
