@@ -6,10 +6,11 @@ const RewardTransaction = require("../models/RewardTransaction");
 
 const router = express.Router();
 
-// Nykaa Rewards Rules
-const POINTS_PER_RUPEE_VALUE = 100; // 100 points = ₹1
-const SIGNUP_BONUS_POINTS = 100; // +100 points (₹1) on signup
+// Makeup Mystery Rewards Rules
+const POINTS_PER_RUPEE_VALUE = 1000; // 1000 points = ₹1 (e.g. 4500 pts = ₹4.50)
+const SIGNUP_BONUS_POINTS = 10000; // +10,000 points (₹10) on signup
 const POINTS_PER_RUPEE_SPENT = 1; // 1 point per ₹1 spent on paid orders
+const MIN_REDEEM_POINTS = 100; // multiples of 100 (e.g. 4500 pts = ₹4.50)
 const EXPIRY_DAYS = 365; // 1 year from credit date
 
 function normalizeShopifyId(id) {
@@ -183,9 +184,9 @@ router.post("/redeem", async (req, res) => {
     const { customerId, email, phone, points } = req.body;
     const pts = Math.floor(Number(points) || 0);
 
-    if (pts < POINTS_PER_RUPEE_VALUE || pts % POINTS_PER_RUPEE_VALUE !== 0) {
+    if (pts < MIN_REDEEM_POINTS || pts % MIN_REDEEM_POINTS !== 0) {
       return res.status(400).json({
-        error: `Points must be a multiple of ${POINTS_PER_RUPEE_VALUE} (100 points = ₹1).`,
+        error: `Points must be at least ${MIN_REDEEM_POINTS} and in multiples of ${MIN_REDEEM_POINTS} (1000 points = ₹1).`,
       });
     }
 
